@@ -1,193 +1,221 @@
-// Fresh-launch burst rider for the pump.fun replay (agent-fun/replay/v2).
+// Launch-burst rider for the pump.fun 6H replay (agent-fun/replay/v2).
 //
-// Idea: right after a CreateEvent most coins drift down, but a launch that is hit by a
-// dense burst of buys and already trades far above its price a few slots back tends to
-// keep running for a while. We enter those with a size capped by the 1% reserve rule,
-// then leave on take-profit, stop-loss or a tight trailing stop once in profit.
-// Separately, a handful of minimum-size "probe" round trips on liquid fresh launches
-// make sure at least 20 distinct coins carry a counted (>= 0.01 SOL) round trip.
-// Everything is a pure function of the hello and batch stream: no clock, no env, no RNG.
+// A fresh mint is entered only when it is still young, its real SOL reserve sits in a mid
+// band, the last price stands well above the price a few slots back, and a dense burst of
+// buys just printed. The ticket is capped by the 1% reserve rule. Positions leave on take
+// profit, stop loss, a trailing stop that arms once in profit, or after a long stale hold.
+// A few minimum-size scout round trips keep at least 20 coins counted.
+// No clock, no RNG: everything is a function of the hello and the batch stream.
+//
+// Tuned on the dev window: burstMin 16 and lockGap 0.20 are the pair whose 90% interval
+// stays above zero; the scouts only run until scoutGoal distinct coins are counted.
 
-import { runBot, BPS } from './vendor/makefun-bot.ts';
-import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
+import { BPS, runBot, type Batch, type BotState, type OrderInput } from './vendor/makefun-bot.ts';
 
-const P = {
-  maxAge: 100, // slots after CreateEvent a launch may still be entered
-  rqMin: 8_000_000_000n, // real quote reserves window at decision time
-  rqMax: 60_000_000_000n,
-  lookback: 5, // slots back for the momentum base price
-  momentum: 0.6, // last price must be this far above the base
-  burstWindow: 3, // slots in which buys are counted
-  burstBuys: 16, // swept 8..24 on the dev day: 16 is the only one whose 90% interval stays above zero
-  size: 400_000_000n, // per-entry spend before the reserve cap
-  takeProfit: 0.5,
-  stopLoss: 0.3,
-  trailArm: 0.05,
-  trail: 0.2, // with burstBuys 16: 0.15 -> +0.43, 0.20 -> +0.63, 0.25 -> +0.54 SOL on the dev day
-  maxHold: 5000,
-  probeTarget: 30, // counted coins we aim for with probes
-  probeAtOnce: 1,
-  keepSlots: 2, // open-position slots probes never take
-  probeAge: 10,
-  probeRq: 5_000_000_000n,
-  probeHold: 3,
+const CFG = {
+  freshSlots: 100,
+  rqFloor: 8_000_000_000n,
+  rqCeil: 60_000_000_000n,
+  baseGap: 5,
+  surge: 0.6,
+  burstSpan: 3,
+  burstMin: 16,
+  ticket: 400_000_000n,
+  gainExit: 0.5,
+  lossExit: 0.3,
+  lockArm: 0.05,
+  lockGap: 0.2,
+  staleSlots: 5000,
+  scoutGoal: 30,
+  scoutLive: 1,
+  scoutReserve: 2,
+  scoutAge: 10,
+  scoutRq: 5_000_000_000n,
+  scoutHold: 3,
 };
 
-const MIN_SPEND = 10_100_000n; // just above the 0.01 SOL counted-buy bar
-const COUNTED = 10_000_000n;
+const DUST = 10_100_000n;
+const COUNT_BAR = 10_000_000n;
 
-interface Res { vq: bigint; vt: bigint; rq: bigint }
+interface Snapshot {
+  vq: bigint;
+  vt: bigint;
+  rq: bigint;
+}
 
-const created = new Map<string, number>();
-const hist = new Map<string, Array<[number, number]>>();
-const buySlots = new Map<string, number[]>();
+const bornAt = new Map<string, number>();
+const trail = new Map<string, [number, number][]>();
+const buyTicks = new Map<string, number[]>();
 const lastRq = new Map<string, bigint>();
-const finished = new Set<string>();
-const tried = new Set<string>();
-const entered = new Map<string, number>();
-const peak = new Map<string, number>();
-const probes = new Set<string>();
+const dead = new Set<string>();
+const blocked = new Set<string>();
+const entrySlot = new Map<string, number>();
+const bestGain = new Map<string, number>();
+const scout = new Set<string>();
 const counted = new Set<string>();
 
-const ceilFee = (q: bigint, bps: bigint): bigint => (q * bps + BPS - 1n) / BPS;
+const feeCeil = (amount: bigint, bps: bigint) => (amount * bps + BPS - 1n) / BPS;
 
-/** Net lamports a full sell of `tokens` would bring now, after curve fees and the tx fee. */
-function exitValue(state: BotState, tokens: bigint, r: Res, tx: bigint): bigint {
-  const q = (tokens * r.vq) / (r.vt + tokens);
-  const f = state.hello.fees;
-  return q - ceilFee(q, BigInt(f.protocol_bps_fallback)) - ceilFee(q, BigInt(f.creator_bps_fallback)) - tx;
+function netProceeds(state: BotState, tokens: bigint, s: Snapshot, tx: bigint): bigint {
+  const gross = (tokens * s.vq) / (s.vt + tokens);
+  const fees = state.hello.fees;
+  const protocol = feeCeil(gross, BigInt(fees.protocol_bps_fallback));
+  const creator = feeCeil(gross, BigInt(fees.creator_bps_fallback));
+  return gross - protocol - creator - tx;
 }
 
-/** Price at the latest recorded slot at least `lookback` slots ago (else the launch price). */
-function basePrice(h: Array<[number, number]>, slot: number): number {
-  for (let i = h.length - 1; i >= 0; i--) if (h[i][0] <= slot - P.lookback) return h[i][1];
-  return h[0][1];
+function basePriceOf(points: [number, number][], slot: number): number {
+  for (let i = points.length - 1; i >= 0; i--) {
+    if (points[i][0] <= slot - CFG.baseGap) return points[i][1];
+  }
+  return points[0][1];
 }
 
-function recentBuys(m: string, slot: number): number {
-  const b = buySlots.get(m);
-  if (b === undefined) return 0;
-  let n = 0;
-  for (let i = b.length - 1; i >= 0 && b[i] >= slot - P.burstWindow; i--) n++;
-  return n;
+function burstOf(mint: string, slot: number): number {
+  const ticks = buyTicks.get(mint);
+  if (ticks === undefined) return 0;
+  let hits = 0;
+  for (let i = ticks.length - 1; i >= 0 && ticks[i] >= slot - CFG.burstSpan; i--) hits++;
+  return hits;
 }
 
 function onBatch(state: BotState, batch: Batch): OrderInput[] {
   const slot = batch.slot;
-  // marks carry our own price impact; the events folded in after them do not
-  const marked = new Map<string, Res>();
+  const marks = new Map<string, Snapshot>();
   for (const mk of batch.marks) {
-    marked.set(mk.mint, { vq: BigInt(mk.virtual_quote_reserves), vt: BigInt(mk.virtual_token_reserves), rq: BigInt(mk.real_quote_reserves) });
+    marks.set(mk.mint, {
+      vq: BigInt(mk.virtual_quote_reserves),
+      vt: BigInt(mk.virtual_token_reserves),
+      rq: BigInt(mk.real_quote_reserves),
+    });
   }
-  const reserves = (m: string): Res | null => {
-    const mk = marked.get(m);
-    if (mk !== undefined) return mk;
-    const c = state.curves.get(m);
-    return c === undefined ? null : { vq: c.virtual_quote_reserves, vt: c.virtual_token_reserves, rq: c.real_quote_reserves };
+  const snapshot = (mint: string): Snapshot | null => {
+    const fromMark = marks.get(mint);
+    if (fromMark !== undefined) return fromMark;
+    const curve = state.curves.get(mint);
+    if (curve === undefined) return null;
+    return { vq: curve.virtual_quote_reserves, vt: curve.virtual_token_reserves, rq: curve.real_quote_reserves };
   };
 
-  const touched: string[] = [];
-  const seen = new Set<string>();
-  for (const e of batch.events) {
-    const m = e.mint;
-    if (e.event === 'CreateEvent') {
-      created.set(m, slot);
-      hist.set(m, [[slot, Number(e.virtual_quote_reserves) / Number(e.virtual_token_reserves)]]);
-      lastRq.set(m, 0n);
-    } else if (e.event === 'TradeEvent') {
-      const rq = BigInt(e.real_quote_reserves);
-      const px = Number(e.virtual_quote_reserves) / Number(e.virtual_token_reserves);
-      let h = hist.get(m);
-      if (h === undefined) { h = []; hist.set(m, h); }
-      if (h.length > 0 && h[h.length - 1][0] === slot) h[h.length - 1] = [slot, px];
-      else h.push([slot, px]);
-      const prev = lastRq.get(m);
-      if (prev !== undefined && rq > prev) {
-        let b = buySlots.get(m);
-        if (b === undefined) { b = []; buySlots.set(m, b); }
-        b.push(slot);
+  const moved: string[] = [];
+  const queued = new Set<string>();
+  for (const ev of batch.events) {
+    const mint = ev.mint;
+    if (ev.event === 'CreateEvent') {
+      bornAt.set(mint, slot);
+      trail.set(mint, [[slot, Number(ev.virtual_quote_reserves) / Number(ev.virtual_token_reserves)]]);
+      lastRq.set(mint, 0n);
+    } else if (ev.event === 'TradeEvent') {
+      const rq = BigInt(ev.real_quote_reserves);
+      const px = Number(ev.virtual_quote_reserves) / Number(ev.virtual_token_reserves);
+      let points = trail.get(mint);
+      if (points === undefined) {
+        points = [];
+        trail.set(mint, points);
       }
-      lastRq.set(m, rq);
-      if (!seen.has(m)) { seen.add(m); touched.push(m); }
+      const tail = points[points.length - 1];
+      if (tail !== undefined && tail[0] === slot) points[points.length - 1] = [slot, px];
+      else points.push([slot, px]);
+      const before = lastRq.get(mint);
+      if (before !== undefined && rq > before) {
+        let ticks = buyTicks.get(mint);
+        if (ticks === undefined) {
+          ticks = [];
+          buyTicks.set(mint, ticks);
+        }
+        ticks.push(slot);
+      }
+      lastRq.set(mint, rq);
+      if (!queued.has(mint)) {
+        queued.add(mint);
+        moved.push(mint);
+      }
     } else {
-      finished.add(m);
+      dead.add(mint);
     }
   }
-  for (const f of batch.fills) {
-    if (f.side === 'buy' && f.status === 'filled' && BigInt(f.quote_lamports) >= COUNTED) counted.add(f.mint);
+  for (const fill of batch.fills) {
+    if (fill.side === 'buy' && fill.status === 'filled' && BigInt(fill.quote_lamports) >= COUNT_BAR) {
+      counted.add(fill.mint);
+    }
   }
 
   const tx = state.txFeeLamports();
-  const pend = new Set<string>();
-  for (const p of state.pending.values()) pend.add(p.order.mint);
+  const inFlight = new Set<string>();
+  for (const order of state.pending.values()) inFlight.add(order.order.mint);
   const orders: OrderInput[] = [];
 
-  // exits first: every held coin without an order in flight is re-judged each batch
-  for (const m of [...state.positions.keys()].sort()) {
-    const pos = state.positions.get(m);
-    if (pos === undefined || pend.has(m) || pos.token_amount === 0n || pos.cost_lamports <= 0n) continue;
-    const r = reserves(m);
-    if (r === null) continue;
-    const ratio = Number(exitValue(state, pos.token_amount, r, tx)) / Number(pos.cost_lamports) - 1;
-    const pk = Math.max(peak.get(m) ?? ratio, ratio);
-    peak.set(m, pk);
-    const age = slot - (entered.get(m) ?? slot);
-    const exit = (probes.has(m) && age >= P.probeHold) || ratio >= P.takeProfit || ratio <= -P.stopLoss ||
-      (pk >= P.trailArm && pk - ratio >= P.trail) || age >= P.maxHold;
-    if (exit) orders.push({ side: 'sell', mint: m, token_amount: pos.token_amount, max_slippage_bps: 10000 });
+  const held = Array.from(state.positions.keys()).sort();
+  for (const mint of held) {
+    const pos = state.positions.get(mint);
+    if (pos === undefined || inFlight.has(mint) || pos.token_amount === 0n || pos.cost_lamports <= 0n) continue;
+    const snap = snapshot(mint);
+    if (snap === null) continue;
+    const ratio = Number(netProceeds(state, pos.token_amount, snap, tx)) / Number(pos.cost_lamports) - 1;
+    const top = Math.max(bestGain.get(mint) ?? ratio, ratio);
+    bestGain.set(mint, top);
+    const age = slot - (entrySlot.get(mint) ?? slot);
+    const timeUp = scout.has(mint) && age >= CFG.scoutHold;
+    const takeProfit = ratio >= CFG.gainExit;
+    const stopLoss = ratio <= -CFG.lossExit;
+    const trailing = top >= CFG.lockArm && top - ratio >= CFG.lockGap;
+    if (timeUp || takeProfit || stopLoss || trailing || age >= CFG.staleSlots) {
+      orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10000 });
+    }
   }
 
   let free = state.freeCashLamports() - BigInt(orders.length) * tx;
-  let slots = state.hello.caps.max_open_positions - state.committedPositionCount();
-  const maxOrders = state.hello.caps.max_orders_per_batch;
-  const capBps = BigInt(state.hello.caps.max_order_bps_of_real_reserve);
-  const cands = [...touched].sort();
+  let seats = state.hello.caps.max_open_positions - state.committedPositionCount();
+  const orderCap = state.hello.caps.max_orders_per_batch;
+  const reserveShare = BigInt(state.hello.caps.max_order_bps_of_real_reserve);
+  const fresh = [...moved].sort();
 
-  // burst entries
-  for (const m of cands) {
-    if (slots <= 0 || orders.length >= maxOrders) break;
-    if (tried.has(m) || finished.has(m) || pend.has(m) || state.positions.has(m)) continue;
-    const c = state.curves.get(m);
-    if (c === undefined || c.complete) continue;
-    const born = created.get(m);
-    if (born === undefined || slot - born > P.maxAge) continue;
-    const r = reserves(m);
-    if (r === null || r.rq < P.rqMin || r.rq > P.rqMax) continue;
-    const h = hist.get(m);
-    if (h === undefined || h.length === 0) continue;
-    if (h[h.length - 1][1] < basePrice(h, slot) * (1 + P.momentum)) continue;
-    if (recentBuys(m, slot) < P.burstBuys) continue;
-    let spend = (r.rq * capBps) / BPS;
-    if (spend > P.size) spend = P.size;
-    if (spend < MIN_SPEND || free < spend + tx) continue;
-    orders.push({ side: 'buy', mint: m, quote_lamports: spend, max_slippage_bps: 10000 });
-    tried.add(m);
-    entered.set(m, slot);
+  for (const mint of fresh) {
+    if (seats <= 0 || orders.length >= orderCap) break;
+    if (blocked.has(mint) || dead.has(mint) || inFlight.has(mint) || state.positions.has(mint)) continue;
+    const curve = state.curves.get(mint);
+    if (curve === undefined || curve.complete) continue;
+    const born = bornAt.get(mint);
+    if (born === undefined || slot - born > CFG.freshSlots) continue;
+    const snap = snapshot(mint);
+    if (snap === null || snap.rq < CFG.rqFloor || snap.rq > CFG.rqCeil) continue;
+    const points = trail.get(mint);
+    if (points === undefined || points.length === 0) continue;
+    if (points[points.length - 1][1] < basePriceOf(points, slot) * (1 + CFG.surge)) continue;
+    if (burstOf(mint, slot) < CFG.burstMin) continue;
+    let spend = (snap.rq * reserveShare) / BPS;
+    if (spend > CFG.ticket) spend = CFG.ticket;
+    if (spend < DUST || free < spend + tx) continue;
+    orders.push({ side: 'buy', mint, quote_lamports: spend, max_slippage_bps: 10000 });
+    blocked.add(mint);
+    entrySlot.set(mint, slot);
     free -= spend + tx;
-    slots -= 1;
+    seats -= 1;
   }
 
-  // probes: minimum-size round trips until enough distinct coins are counted
-  let live = 0;
-  for (const m of state.positions.keys()) if (probes.has(m)) live++;
-  for (const m of pend) if (probes.has(m)) live++;
-  let want = P.probeTarget - counted.size;
-  for (const m of cands) {
-    if (want <= 0 || live >= P.probeAtOnce || slots <= P.keepSlots || orders.length >= maxOrders) break;
-    if (tried.has(m) || finished.has(m) || pend.has(m) || state.positions.has(m)) continue;
-    const born = created.get(m);
-    if (born === undefined || slot - born > P.probeAge) continue;
-    const r = reserves(m);
-    if (r === null || r.rq < P.probeRq || (r.rq * capBps) / BPS < MIN_SPEND || free < MIN_SPEND + 3n * tx) continue;
-    orders.push({ side: 'buy', mint: m, quote_lamports: MIN_SPEND, max_slippage_bps: 10000 });
-    tried.add(m);
-    probes.add(m);
-    entered.set(m, slot);
-    free -= MIN_SPEND + tx;
-    slots -= 1;
-    live += 1;
-    want -= 1;
+  let liveScouts = 0;
+  for (const mint of state.positions.keys()) if (scout.has(mint)) liveScouts++;
+  for (const mint of inFlight) if (scout.has(mint)) liveScouts++;
+  let wanted = CFG.scoutGoal - counted.size;
+  for (const mint of fresh) {
+    if (wanted <= 0 || liveScouts >= CFG.scoutLive || seats <= CFG.scoutReserve || orders.length >= orderCap) break;
+    if (blocked.has(mint) || dead.has(mint) || inFlight.has(mint) || state.positions.has(mint)) continue;
+    const born = bornAt.get(mint);
+    if (born === undefined || slot - born > CFG.scoutAge) continue;
+    const snap = snapshot(mint);
+    if (snap === null || snap.rq < CFG.scoutRq) continue;
+    if ((snap.rq * reserveShare) / BPS < DUST) continue;
+    if (free < DUST + 3n * tx) continue;
+    orders.push({ side: 'buy', mint, quote_lamports: DUST, max_slippage_bps: 10000 });
+    blocked.add(mint);
+    scout.add(mint);
+    entrySlot.set(mint, slot);
+    free -= DUST + tx;
+    seats -= 1;
+    liveScouts += 1;
+    wanted -= 1;
   }
+
   return orders;
 }
 
